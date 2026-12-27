@@ -1,0 +1,168 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The TechMap Connector installer.
+
+  What it does, and all it does: copies the service and the tray to Program Files, registers the
+  service, starts it, and puts the tray in the Start menu and in the all-users Startup folder so
+  it is there when the technician logs in.
+
+  What it deliberately does not do: ask for anything except a path and a service account, and
+  touch the enrollment code. Enrolling is the tray's job (menu: "Enrol this machine..."), because
+  the person with the code is standing at the machine, and an installer that stops to ask
+  questions is an installer that cannot be run from a script across twenty machines.
+
+  No UI: this is built for `msiexec /i ... /qn`, with one public property a script may set:
+    INSTALLFOLDER   where the binaries go (default: Program Files\TechMap Connector)
+
+  The service runs as LocalSystem, which is what ServiceInstall uses when no account is named,
+  and that is deliberate. Naming an account without a password is how a package installs a
+  service that cannot start: Windows answers "Verify that you have sufficient privileges to
+  start system services", which sends the reader looking for a permission problem that is not
+  there. A service account with a password is not supported yet, because it would need the
+  password passed as a property, which means a command line, which means a credential in a log.
+
+  Nothing here has been built or run where it was written: there is no WiX on the machine that
+  authored it. CI builds it on a Windows runner, and the first run of this file is the first
+  proof that it is valid. Treat it as a starting point that a technician will find four things
+  wrong with.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <!--
+    The version CI stamps into this build. It is overridable so every build can carry its own
+    number: two builds both called 1.0.0 are indistinguishable in Add or Remove Programs, and a
+    technician who cannot tell which one he installed cannot tell whether the fix is in it.
+  -->
+  <?ifndef ProductVersion ?>
+  <?define ProductVersion = "1.0.0" ?>
+  <?endif ?>
+
+  <Package
+      Name="TechMap Connector"
+      Manufacturer="CompuMob"
+      Version="$(var.ProductVersion)"
+      UpgradeCode="3f4c9a12-7b2e-4d58-9c61-0a5e8d2b7c93"
+      Scope="perMachine"
+      Compressed="yes">
+
+    <SummaryInformation Description="TechMap Connector: discovers this site's devices and reports them to TechMap." />
+
+    <!--
+      AllowSameVersionUpgrades: without it, installing a build with the same version number as
+      the one already there does not replace it. Every build used to be 1.0.0, so installing a
+      new build over an old one was a same-version install, which Windows treats as a repair of
+      the copy that is already there - the binaries can stay as they were while the person who
+      ran it believes the fix is installed. With this, the old product is removed and the new
+      one takes its place in the same upgrade, and the service is stopped and restarted as part
+      of it.
+    -->
+    <MajorUpgrade
+        AllowSameVersionUpgrades="yes"
+        DowngradeErrorMessage="A newer version of the TechMap Connector is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!--
+      Program Files: the binaries. The service and the tray live in the same folder, so one
+      appsettings.json serves both and the tray finds the service executable beside itself.
+    -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="TechMap Connector">
+
+        <Component Id="ServiceBinary" Guid="8a2f6c14-5d3b-4e77-9b21-6c0d4a8e5f31">
+          <File Id="ServiceExe" Source="connector\installer\payload\TechMap.Connector.Service.exe" KeyPath="yes" />
+
+          <!--
+            The service: automatic start, restarted by the service manager if it dies. No
+            Account attribute on purpose - ServiceInstall then installs it as LocalSystem,
+            which is the account the service needs (it writes under ProgramData and reads a
+            machine-scope DPAPI secret).
+          -->
+          <ServiceInstall
+              Id="ConnectorServiceInstall"
+              Name="TechMapConnector"
+              DisplayName="TechMap Connector"
+              Description="Discovers the devices on this site and reports them to TechMap. It never receives SNMP credentials from the server."
+              Type="ownProcess"
+              Start="auto"
+              ErrorControl="normal" />
+
+          <!--
+            Stopped on upgrade and uninstall, and deliberately not started at the end of the
+            install. The service refuses to run until the machine is enrolled - Program.cs exits
+            with a configuration error when SiteId is empty, which it is on a fresh install - so
+            a Start here can only fail, and a failed Start is what turns a good install into
+            "Service failed to start. Verify that you have sufficient privileges". It is
+            auto-start, so it comes up at the next boot; after enrolling, start it from Services or reboot.
+          -->
+          <ServiceControl
+              Id="ConnectorServiceControl"
+              Name="TechMapConnector"
+              Stop="both"
+              Remove="uninstall"
+              Wait="yes" />
+        </Component>
+
+        <Component Id="TrayBinary" Guid="b71e4d90-2c58-4a3f-8e16-9d7f0b5c3a42">
+          <File Id="TrayExe" Source="connector\installer\payload\TechMap.Connector.Tray.exe" KeyPath="yes" />
+        </Component>
+
+        <!-- The window: the control surface. It holds no state of its own, so it can be
+             opened and closed at any time without disturbing the agent. -->
+        <Component Id="UiBinary" Guid="7c1d3a58-4b62-4f90-8e27-5a9c6b1f0d38">
+          <File Id="UiExe" Source="connector\installer\payload\TechMap.Connector.Ui.exe" KeyPath="yes" />
+        </Component>
+
+        <Component Id="ShippedSettings" Guid="c0d58a37-9e41-4b62-8f70-1a3c6e9d2b58">
+          <File Id="AppSettings" Source="connector\installer\payload\appsettings.json" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Start menu: one entry, the window. It is what a technician opens to see what the
+         agent found and to press Scan now; the tray stays in the notification area for the
+         one-glance state. -->
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ConnectorMenuFolder" Name="TechMap Connector">
+        <Component Id="StartMenuShortcut" Guid="d4a7f261-8b39-4c05-9e72-5f1a8c3b6d04">
+          <Shortcut
+              Id="UiStartMenuShortcut"
+              Name="TechMap Connector"
+              Description="What the connector found, and the way to scan now or enrol this machine."
+              Target="[INSTALLFOLDER]TechMap.Connector.Ui.exe"
+              WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="RemoveConnectorMenuFolder" On="uninstall" />
+          <!-- HKMU is HKLM for this per-machine package; the keypath keeps the component whole. -->
+          <RegistryValue Root="HKMU" Key="Software\CompuMob\TechMap\Connector" Name="startMenu" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <!--
+      Startup: the tray for anyone who logs in, so the state is visible without anyone
+      remembering to launch it.
+
+      The all-users Startup folder has no standard directory id in WiX 5 (only the per-user
+      StartupFolder, which would start the tray for the installing account alone), so this is
+      the machine-wide Run entry instead: the same effect for every account on the machine,
+      and no invented directory id.
+    -->
+    <Component Id="StartupEntry" Guid="e92b5c48-1a76-4d3e-8b05-7c2f9a4e6d13" Directory="INSTALLFOLDER">
+      <RegistryValue
+          Root="HKMU"
+          Key="Software\Microsoft\Windows\CurrentVersion\Run"
+          Name="TechMapConnectorTray"
+          Type="string"
+          Value="&quot;[INSTALLFOLDER]TechMap.Connector.Tray.exe&quot;"
+          KeyPath="yes" />
+    </Component>
+
+    <Feature Id="Connector" Title="TechMap Connector" Level="1">
+      <ComponentRef Id="ServiceBinary" />
+      <ComponentRef Id="TrayBinary" />
+      <ComponentRef Id="UiBinary" />
+      <ComponentRef Id="ShippedSettings" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="StartupEntry" />
+    </Feature>
+  </Package>
+</Wix>
